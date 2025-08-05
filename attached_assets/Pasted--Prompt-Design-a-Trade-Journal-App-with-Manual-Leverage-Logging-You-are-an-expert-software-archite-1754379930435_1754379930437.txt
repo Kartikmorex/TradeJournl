@@ -1,0 +1,100 @@
+✅ Prompt: Design a Trade Journal App with Manual Leverage Logging
+You are an expert software architect and product designer. I want you to help me build a trade journal web app (or mobile app) to log and analyze my trades as a retail trader. I should be able to input trades manually and include a leverage field (as a manual number input).
+
+🎯 Goals:
+Track all my trades manually with full control.
+
+Include manual leverage input per trade.
+
+Automatically calculate metrics like risk %, PnL, margin used, etc.
+
+Log psychology, trade notes, and screenshots.
+
+Review trades by strategy, performance, and mistakes.
+
+Visualize analytics like equity curve, win rate, RR distribution.
+
+Optional: AI trade review assistant that identifies patterns and provides feedback.
+
+🛠️ Features & Modules:
+1. Trade Entry Form:
+Symbol
+
+Direction (Long/Short)
+
+Entry/Exit price
+
+Entry/Exit time
+
+Leverage (Manual number input)
+
+Position Size
+
+Stop Loss & Take Profit levels
+
+Account balance at time of trade
+
+Risk % per trade
+
+Strategy used (tag/dropdown)
+
+Confidence score (1–5)
+
+Market condition
+
+Session (London, NY, Asia)
+
+Pre-trade notes
+
+Emotion (before/after)
+
+Screenshot uploads (before & after)
+
+2. Trade History Table:
+List of all trades with sorting/filtering
+
+Inline edit or delete
+
+Export to CSV/Excel
+
+3. Analytics:
+Win rate, Avg RR, Expectancy
+
+PnL over time (equity curve)
+
+Leverage usage analysis
+
+Trade duration metrics
+
+Strategy-wise performance
+
+4. AI Review (Optional):
+“This trade had poor RR with high leverage” insights
+
+Detect revenge/fomo patterns
+
+Weekly summary suggestions
+
+⚙️ Technical Notes:
+Manual trade input for MVP
+
+Local or Firebase DB for storage
+
+Simple React or Flutter UI
+
+Allow leverage input as any number (e.g., 1x to 500x)
+
+Auto-calculate margin used = Position Size / Leverage
+
+Allow tagging and reflection on each trade
+
+🎨 UI Preferences:
+Minimal and clean
+
+Dashboard > Add Trade > History > Analytics
+
+Dark mode optional
+
+Now help me break this down into components or start generating the code (React/Firebase preferred). Prioritize modular design for reuse (e.g., trade input form, analytics widgets, AI assistant modules).
+
+💡 Bonus: Suggest future roadmap features (like broker syncing, AI feedback, setup grading).
