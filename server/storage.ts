@@ -1,10 +1,18 @@
-import { type User, type InsertUser, type Trade, type InsertTrade, type UpdateTrade } from "@shared/schema";
-import { randomUUID } from "crypto";
+import { type User, type InsertUser, type Trade, type InsertTrade, type UpdateTrade, users, trades } from "@shared/schema";
+import { db } from "./db";
+import { eq } from "drizzle-orm";
+import bcrypt from "bcryptjs";
+import { nanoid } from "nanoid";
 
 export interface IStorage {
+  // User operations
   getUser(id: string): Promise<User | undefined>;
-  getUserByUsername(username: string): Promise<User | undefined>;
-  createUser(user: InsertUser): Promise<User>;
+  getUserByEmail(email: string): Promise<User | undefined>;
+  createUser(user: { email: string; firstName: string; lastName: string; password: string }): Promise<User>;
+  verifyPassword(user: User, password: string): Promise<boolean>;
+  updateUser(id: string, updates: Partial<User>): Promise<User | undefined>;
+  createResetToken(email: string): Promise<string | null>;
+  resetPassword(token: string, newPassword: string): Promise<boolean>;
   
   // Trade operations
   getTrades(userId: string): Promise<Trade[]>;
@@ -14,47 +22,102 @@ export interface IStorage {
   deleteTrade(id: string, userId: string): Promise<boolean>;
 }
 
-export class MemStorage implements IStorage {
-  private users: Map<string, User>;
-  private trades: Map<string, Trade>;
-
-  constructor() {
-    this.users = new Map();
-    this.trades = new Map();
-  }
-
+export class DatabaseStorage implements IStorage {
+  // User operations
   async getUser(id: string): Promise<User | undefined> {
-    return this.users.get(id);
+    const [user] = await db.select().from(users).where(eq(users.id, id));
+    return user || undefined;
   }
 
-  async getUserByUsername(username: string): Promise<User | undefined> {
-    return Array.from(this.users.values()).find(
-      (user) => user.username === username,
-    );
+  async getUserByEmail(email: string): Promise<User | undefined> {
+    const [user] = await db.select().from(users).where(eq(users.email, email));
+    return user || undefined;
   }
 
-  async createUser(insertUser: InsertUser): Promise<User> {
-    const id = randomUUID();
-    const user: User = { ...insertUser, id };
-    this.users.set(id, user);
+  async createUser(userData: { email: string; firstName: string; lastName: string; password: string }): Promise<User> {
+    const passwordHash = await bcrypt.hash(userData.password, 12);
+    const [user] = await db
+      .insert(users)
+      .values({
+        email: userData.email,
+        firstName: userData.firstName,
+        lastName: userData.lastName,
+        passwordHash,
+      })
+      .returning();
     return user;
   }
 
+  async verifyPassword(user: User, password: string): Promise<boolean> {
+    return bcrypt.compare(password, user.passwordHash);
+  }
+
+  async updateUser(id: string, updates: Partial<User>): Promise<User | undefined> {
+    const [user] = await db
+      .update(users)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(users.id, id))
+      .returning();
+    return user || undefined;
+  }
+
+  async createResetToken(email: string): Promise<string | null> {
+    const user = await this.getUserByEmail(email);
+    if (!user) return null;
+
+    const resetToken = nanoid(32);
+    const resetTokenExpiry = new Date(Date.now() + 3600000); // 1 hour
+
+    await db
+      .update(users)
+      .set({ resetToken, resetTokenExpiry })
+      .where(eq(users.id, user.id));
+
+    return resetToken;
+  }
+
+  async resetPassword(token: string, newPassword: string): Promise<boolean> {
+    const [user] = await db
+      .select()
+      .from(users)
+      .where(eq(users.resetToken, token));
+
+    if (!user || !user.resetTokenExpiry || user.resetTokenExpiry < new Date()) {
+      return false;
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await db
+      .update(users)
+      .set({
+        passwordHash,
+        resetToken: null,
+        resetTokenExpiry: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id));
+
+    return true;
+  }
+
+  // Trade operations
   async getTrades(userId: string): Promise<Trade[]> {
-    return Array.from(this.trades.values())
-      .filter(trade => trade.userId === userId)
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return await db
+      .select()
+      .from(trades)
+      .where(eq(trades.userId, userId))
+      .orderBy(trades.createdAt);
   }
 
   async getTrade(id: string, userId: string): Promise<Trade | undefined> {
-    const trade = this.trades.get(id);
-    return trade && trade.userId === userId ? trade : undefined;
+    const [trade] = await db
+      .select()
+      .from(trades)
+      .where(eq(trades.id, id) && eq(trades.userId, userId));
+    return trade || undefined;
   }
 
   async createTrade(tradeData: InsertTrade & { userId: string }): Promise<Trade> {
-    const id = randomUUID();
-    const now = new Date();
-    
     // Calculate PnL if exit price is provided
     let pnl = "0";
     if (tradeData.exitPrice) {
@@ -73,63 +136,69 @@ export class MemStorage implements IStorage {
     // Calculate margin used
     const marginUsed = (parseFloat(tradeData.positionSize) / parseFloat(tradeData.leverage)).toFixed(2);
 
-    const trade: Trade = {
-      ...tradeData,
-      id,
-      pnl,
-      marginUsed,
-      isActive: !tradeData.exitPrice,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const [trade] = await db
+      .insert(trades)
+      .values({
+        ...tradeData,
+        pnl,
+        marginUsed,
+        isActive: !tradeData.exitPrice,
+      })
+      .returning();
 
-    this.trades.set(id, trade);
     return trade;
   }
 
   async updateTrade(id: string, userId: string, updates: UpdateTrade): Promise<Trade | undefined> {
-    const existingTrade = this.trades.get(id);
-    if (!existingTrade || existingTrade.userId !== userId) {
-      return undefined;
-    }
+    // First check if trade exists and belongs to user
+    const existingTrade = await this.getTrade(id, userId);
+    if (!existingTrade) return undefined;
 
-    const updatedTrade = { ...existingTrade, ...updates, updatedAt: new Date() };
-
-    // Recalculate PnL if prices changed
+    // Recalculate derived values if necessary
+    let calculatedUpdates: any = { ...updates };
+    
     if (updates.exitPrice || updates.entryPrice || updates.positionSize || updates.leverage || updates.direction) {
-      const entryPrice = parseFloat(updatedTrade.entryPrice);
-      const exitPrice = updatedTrade.exitPrice ? parseFloat(updatedTrade.exitPrice) : null;
+      const entryPrice = parseFloat(updates.entryPrice || existingTrade.entryPrice);
+      const exitPrice = updates.exitPrice ? parseFloat(updates.exitPrice) : null;
       
       if (exitPrice) {
-        const positionSize = parseFloat(updatedTrade.positionSize);
-        const leverage = parseFloat(updatedTrade.leverage);
+        const positionSize = parseFloat(updates.positionSize || existingTrade.positionSize);
+        const leverage = parseFloat(updates.leverage || existingTrade.leverage);
+        const direction = updates.direction || existingTrade.direction;
         
-        const priceDiff = updatedTrade.direction === 'long' 
+        const priceDiff = direction === 'long' 
           ? exitPrice - entryPrice 
           : entryPrice - exitPrice;
         
-        updatedTrade.pnl = ((priceDiff / entryPrice) * positionSize * leverage).toFixed(2);
-        updatedTrade.isActive = false;
+        calculatedUpdates.pnl = ((priceDiff / entryPrice) * positionSize * leverage).toFixed(2);
+        calculatedUpdates.isActive = false;
       } else {
-        updatedTrade.pnl = "0";
-        updatedTrade.isActive = true;
+        calculatedUpdates.pnl = "0";
+        calculatedUpdates.isActive = true;
       }
 
       // Recalculate margin used
-      updatedTrade.marginUsed = (parseFloat(updatedTrade.positionSize) / parseFloat(updatedTrade.leverage)).toFixed(2);
+      const positionSize = parseFloat(updates.positionSize || existingTrade.positionSize);
+      const leverage = parseFloat(updates.leverage || existingTrade.leverage);
+      calculatedUpdates.marginUsed = (positionSize / leverage).toFixed(2);
     }
 
-    this.trades.set(id, updatedTrade);
-    return updatedTrade;
+    const [trade] = await db
+      .update(trades)
+      .set({ ...calculatedUpdates, updatedAt: new Date() })
+      .where(eq(trades.id, id) && eq(trades.userId, userId))
+      .returning();
+
+    return trade || undefined;
   }
 
   async deleteTrade(id: string, userId: string): Promise<boolean> {
-    const trade = this.trades.get(id);
-    if (!trade || trade.userId !== userId) {
-      return false;
-    }
-    return this.trades.delete(id);
+    const result = await db
+      .delete(trades)
+      .where(eq(trades.id, id) && eq(trades.userId, userId));
+    
+    return (result.rowCount || 0) > 0;
   }
 }
 
-export const storage = new MemStorage();
+export const storage = new DatabaseStorage();

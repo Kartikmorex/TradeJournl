@@ -1,55 +1,247 @@
 import type { Express } from "express";
+import express from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
-import { insertTradeSchema, updateTradeSchema } from "@shared/schema";
+import { getSession, requireAuth, optionalAuth } from "./auth";
+import { 
+  insertTradeSchema, 
+  updateTradeSchema, 
+  signUpSchema, 
+  signInSchema, 
+  resetPasswordSchema,
+  newPasswordSchema 
+} from "@shared/schema";
 import { z } from "zod";
+import multer from "multer";
+import path from "path";
+import { nanoid } from "nanoid";
 
 export async function registerRoutes(app: Express): Promise<Server> {
-  // Mock user for demo - in real app would use authentication
-  const DEMO_USER_ID = "demo-user";
+  // Session middleware
+  app.use(getSession());
 
-  // Get all trades
-  app.get("/api/trades", async (req, res) => {
+  // Configure multer for image uploads
+  const storage_config = multer.diskStorage({
+    destination: (req, file, cb) => {
+      cb(null, 'uploads/');
+    },
+    filename: (req, file, cb) => {
+      const uniqueName = `${nanoid()}_${Date.now()}${path.extname(file.originalname)}`;
+      cb(null, uniqueName);
+    }
+  });
+
+  const upload = multer({
+    storage: storage_config,
+    limits: {
+      fileSize: 5 * 1024 * 1024, // 5MB limit
+    },
+    fileFilter: (req, file, cb) => {
+      if (file.mimetype.startsWith('image/')) {
+        cb(null, true);
+      } else {
+        cb(new Error('Only image files are allowed'));
+      }
+    }
+  });
+
+  // Serve static files from uploads directory (with authentication check)
+  app.use('/uploads', requireAuth);
+  app.use('/uploads', express.static('uploads'));
+
+  // Authentication routes
+  app.post("/api/auth/signup", async (req, res) => {
     try {
-      const trades = await storage.getTrades(DEMO_USER_ID);
+      const validatedData = signUpSchema.parse(req.body);
+      
+      // Check if user already exists
+      const existingUser = await storage.getUserByEmail(validatedData.email);
+      if (existingUser) {
+        return res.status(400).json({ message: "User already exists with this email" });
+      }
+
+      const user = await storage.createUser(validatedData);
+      
+      // Create session
+      req.session.userId = user.id;
+      
+      // Return user without password
+      const { passwordHash, resetToken, resetTokenExpiry, ...userWithoutPassword } = user;
+      res.status(201).json({ user: userWithoutPassword });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ message: "Invalid data", errors: error.errors });
+      }
+      console.error("Signup error:", error);
+      res.status(500).json({ message: "Failed to create account" });
+    }
+  });
+
+  app.post("/api/auth/signin", async (req, res) => {
+    try {
+      const validatedData = signInSchema.parse(req.body);
+      
+      const user = await storage.getUserByEmail(validatedData.email);
+      if (!user) {
+        return res.status(401).json({ message: "Invalid email or password" });
+      }
+
+      const isValidPassword = await storage.verifyPassword(user, validatedData.password);
+      if (!isValidPassword) {
+        return res.status(401).json({ message: "Invalid email or password" });
+      }
+
+      // Create session
+      req.session.userId = user.id;
+      
+      // Return user without password
+      const { passwordHash, resetToken, resetTokenExpiry, ...userWithoutPassword } = user;
+      res.json({ user: userWithoutPassword });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ message: "Invalid data", errors: error.errors });
+      }
+      console.error("Signin error:", error);
+      res.status(500).json({ message: "Failed to sign in" });
+    }
+  });
+
+  app.post("/api/auth/signout", (req, res) => {
+    req.session.destroy((err) => {
+      if (err) {
+        return res.status(500).json({ message: "Failed to sign out" });
+      }
+      res.json({ message: "Signed out successfully" });
+    });
+  });
+
+  app.get("/api/auth/user", requireAuth, (req, res) => {
+    const { passwordHash, resetToken, resetTokenExpiry, ...userWithoutPassword } = req.user!;
+    res.json(userWithoutPassword);
+  });
+
+  app.post("/api/auth/reset-password", async (req, res) => {
+    try {
+      const validatedData = resetPasswordSchema.parse(req.body);
+      
+      const token = await storage.createResetToken(validatedData.email);
+      if (!token) {
+        // Don't reveal if email exists or not
+        return res.json({ message: "If an account with that email exists, we've sent a password reset link." });
+      }
+
+      // In a real app, you would send an email with the reset link
+      // For demo purposes, we'll just return the token
+      res.json({ 
+        message: "Password reset link sent to your email",
+        // In production, remove this line:
+        resetToken: token 
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ message: "Invalid data", errors: error.errors });
+      }
+      console.error("Reset password error:", error);
+      res.status(500).json({ message: "Failed to process password reset" });
+    }
+  });
+
+  app.post("/api/auth/new-password", async (req, res) => {
+    try {
+      const validatedData = newPasswordSchema.parse(req.body);
+      
+      const success = await storage.resetPassword(validatedData.token, validatedData.password);
+      if (!success) {
+        return res.status(400).json({ message: "Invalid or expired reset token" });
+      }
+
+      res.json({ message: "Password reset successfully" });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ message: "Invalid data", errors: error.errors });
+      }
+      console.error("New password error:", error);
+      res.status(500).json({ message: "Failed to reset password" });
+    }
+  });
+
+  // Trade routes (require authentication)
+  app.get("/api/trades", requireAuth, async (req, res) => {
+    try {
+      const trades = await storage.getTrades(req.user!.id);
       res.json(trades);
     } catch (error) {
+      console.error("Get trades error:", error);
       res.status(500).json({ message: "Failed to fetch trades" });
     }
   });
 
   // Get single trade
-  app.get("/api/trades/:id", async (req, res) => {
+  app.get("/api/trades/:id", requireAuth, async (req, res) => {
     try {
-      const trade = await storage.getTrade(req.params.id, DEMO_USER_ID);
+      const trade = await storage.getTrade(req.params.id, req.user!.id);
       if (!trade) {
         return res.status(404).json({ message: "Trade not found" });
       }
       res.json(trade);
     } catch (error) {
+      console.error("Get trade error:", error);
       res.status(500).json({ message: "Failed to fetch trade" });
     }
   });
 
-  // Create trade
-  app.post("/api/trades", async (req, res) => {
+  // Create trade with optional image upload
+  app.post("/api/trades", requireAuth, upload.array('tradeImages', 5), async (req, res) => {
     try {
       const validatedData = insertTradeSchema.parse(req.body);
-      const trade = await storage.createTrade({ ...validatedData, userId: DEMO_USER_ID });
+      
+      // Handle uploaded images
+      const tradeImages = (req.files as Express.Multer.File[])?.map(file => ({
+        filename: file.filename,
+        originalName: file.originalname,
+        path: `/uploads/${file.filename}`,
+        size: file.size,
+        uploadedAt: new Date().toISOString()
+      })) || [];
+
+      const trade = await storage.createTrade({ 
+        ...validatedData, 
+        userId: req.user!.id,
+        tradeImages: tradeImages.length > 0 ? tradeImages : null
+      });
+      
       res.status(201).json(trade);
     } catch (error) {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: "Invalid trade data", errors: error.errors });
       }
+      console.error("Create trade error:", error);
       res.status(500).json({ message: "Failed to create trade" });
     }
   });
 
-  // Update trade
-  app.patch("/api/trades/:id", async (req, res) => {
+  // Update trade with optional image upload
+  app.patch("/api/trades/:id", requireAuth, upload.array('tradeImages', 5), async (req, res) => {
     try {
       const validatedData = updateTradeSchema.parse(req.body);
-      const trade = await storage.updateTrade(req.params.id, DEMO_USER_ID, validatedData);
+      
+      // Handle uploaded images
+      const newImages = (req.files as Express.Multer.File[])?.map(file => ({
+        filename: file.filename,
+        originalName: file.originalname,
+        path: `/uploads/${file.filename}`,
+        size: file.size,
+        uploadedAt: new Date().toISOString()
+      })) || [];
+
+      // If new images are uploaded, add them to existing images
+      if (newImages.length > 0) {
+        const existingTrade = await storage.getTrade(req.params.id, req.user!.id);
+        const existingImages = (existingTrade?.tradeImages as any[]) || [];
+        validatedData.tradeImages = [...existingImages, ...newImages];
+      }
+
+      const trade = await storage.updateTrade(req.params.id, req.user!.id, validatedData);
       if (!trade) {
         return res.status(404).json({ message: "Trade not found" });
       }
@@ -58,27 +250,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: "Invalid trade data", errors: error.errors });
       }
+      console.error("Update trade error:", error);
       res.status(500).json({ message: "Failed to update trade" });
     }
   });
 
   // Delete trade
-  app.delete("/api/trades/:id", async (req, res) => {
+  app.delete("/api/trades/:id", requireAuth, async (req, res) => {
     try {
-      const success = await storage.deleteTrade(req.params.id, DEMO_USER_ID);
+      const success = await storage.deleteTrade(req.params.id, req.user!.id);
       if (!success) {
         return res.status(404).json({ message: "Trade not found" });
       }
       res.status(204).send();
     } catch (error) {
+      console.error("Delete trade error:", error);
       res.status(500).json({ message: "Failed to delete trade" });
     }
   });
 
   // Get analytics/metrics
-  app.get("/api/analytics", async (req, res) => {
+  app.get("/api/analytics", requireAuth, async (req, res) => {
     try {
-      const trades = await storage.getTrades(DEMO_USER_ID);
+      const trades = await storage.getTrades(req.user!.id);
       const closedTrades = trades.filter(trade => !trade.isActive);
       
       if (closedTrades.length === 0) {
@@ -185,6 +379,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         strategyPerformance: strategyStats
       });
     } catch (error) {
+      console.error("Analytics error:", error);
       res.status(500).json({ message: "Failed to fetch analytics" });
     }
   });
